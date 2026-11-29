@@ -25,9 +25,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
-from statistics import median
+from statistics import median, pstdev
 from typing import Optional, Sequence
 
 from state_machine.beacon_search import BeaconSearch, SearchConfig, SearchPhase
@@ -115,6 +115,14 @@ class AutoParkConfig:
     align_mode: str = "look90"
     pulses_per_90: int = 18                     # 왼쪽 90° 끊어 돌기 (시험 바닥 기준)
     right_pulses_per_90: int = 17               # 오른쪽 90° 끊어 돌기 (시험 바닥 기준)
+    # 90° 회전 횟수 자동 수정: 벽 쪽으로 90°를 다 돈 뒤 벽(마커) 기울기로 실제로 돈 각도를 구해
+    # 다음 90° 회전부터 쓸 횟수를 고친다. 예) 18번 돌았는데 95° → 다음부터 17번.
+    # 바닥 마찰이 바뀌어도 첫 회전 결과로 기준을 맞추기 위한 것. TODO: 실주행 검증
+    learn_turn_pulses: bool = True
+    turn_learn_max_step: int = 1                # 한 번에 바꾸는 최대 횟수 (잡음에 휘둘리지 않게)
+    turn_learn_max_spread_deg: float = 4.0      # 기울기 값이 이보다 흔들리면 믿지 않고 안 고침
+    turn_learn_min_pulses: int = 12             # 고친 값의 허용 범위
+    turn_learn_max_pulses: int = 24
     turn_pause_sec: float = 0.3                 # 90° 돌 때 한 번 돌고 쉬는 시간
     look_sec: float = 1.5                       # 멈춰서 마커를 보는 시간 (이 동안의 평균으로 판단)
     look_min_frames: int = 3                    # 자세를 믿으려면 최소 이만큼 봐야 함
@@ -237,6 +245,9 @@ class AutoParkController:
         self.pose_estimator = PoseEstimator(
             marker_mm=self.cfg.marker_mm, hfov_deg=self.cfg.camera_hfov_deg
         )
+        # 회전 방향별(+1 오른쪽 / -1 왼쪽)로 고친 90° 횟수. reset()으로 지우지 않는다.
+        self.learned_pulses: dict[int, int] = {}
+        self.turn_learn_log: list[str] = []
         self.reset()
 
     def reset(self) -> None:
@@ -283,6 +294,7 @@ class AutoParkController:
         self._wall_before_move: Optional[tuple[dict[int, list[Pose]], float, float]] = None
         self._look_frames = 0                   # 보는 동안 받은 새 영상 수
         self._yaw_fixes = 0
+        self._turn_check: Optional[tuple[int, int]] = None   # 방금 끝까지 돈 90° 회전 (방향, 횟수)
         self.look_moves = 0
         self.last_look: Optional[str] = None    # 마지막 판단 내용 (로그·테스트용)
         self._peek = 0                          # 안 보일 때 좌우 확인 단계 (0: 안 함, 1: 벽쪽, 2: 반대쪽)
@@ -670,7 +682,41 @@ class AutoParkController:
         return -1 if self.cfg.marker_search_direction == "left" else 1
 
     def _pulses_for_90(self, sign: int) -> int:
+        if sign in self.learned_pulses:
+            return self.learned_pulses[sign]
         return self.cfg.right_pulses_per_90 if sign > 0 else self.cfg.pulses_per_90
+
+    def _learn_turn(self, yaw: float) -> Optional[str]:
+        """방금 끝까지 돈 90° 회전 뒤 본 벽 기울기로 그 방향의 90° 횟수를 고친다.
+
+        yaw + = 오른쪽으로 더 돌아야 벽과 직각. 방향 sign(+1 오른쪽)으로 count번 돌았다면
+        실제로 돈 각도 = 90° - sign × yaw. 1번에 (실제 각도 / count)°씩 돌았다고 보고
+        90°에 필요한 횟수 = round(90 × count / 실제 각도).
+        """
+        sign, count = self._turn_check
+        self._turn_check = None
+        if not self.cfg.learn_turn_pulses or count <= 0:
+            return None
+        side = "오른쪽" if sign > 0 else "왼쪽"
+        spread = pstdev(self._look_yaws) if len(self._look_yaws) > 1 else 0.0
+        if spread > self.cfg.turn_learn_max_spread_deg:
+            note = f"{side} 90° 기준 {count}번 유지 (벽 각도 흔들림 ±{spread:.1f}°라 안 고침)"
+            self.turn_learn_log.append(note)
+            return note
+        actual = 90.0 - sign * yaw
+        if actual <= 0:
+            return None
+        new = round(90.0 * count / actual)
+        step = self.cfg.turn_learn_max_step
+        new = max(count - step, min(count + step, new))
+        new = max(self.cfg.turn_learn_min_pulses, min(self.cfg.turn_learn_max_pulses, new))
+        if new == count:
+            note = f"{side} 90° 기준 {count}번 유지 (실제 약 {actual:.0f}°)"
+        else:
+            self.learned_pulses[sign] = new
+            note = f"{side} 90° 기준 {count}번→{new}번 수정 (실제 약 {actual:.0f}°, 벽 각도 {yaw:+.1f}°)"
+        self.turn_learn_log.append(note)
+        return note
 
     def _travel_sign(self) -> int:
         """벽을 볼 때 자세의 옆 오차(+ = 카메라가 오른쪽)를 진행 방향 앞(+)으로 바꾸는 부호."""
@@ -714,6 +760,7 @@ class AutoParkController:
         along_view = 1 if self._target_bearing > 0 else -1
         direction = -self._turn_since_target or along_view
         self._target_recovery = (direction, 0)
+        self._turn_check = None
         self.phase = AutoParkPhase.ARUCO_ALIGN
         self._yaw_fixes = 0
         self._enter_look("LOOK")
@@ -777,6 +824,7 @@ class AutoParkController:
         return plan, t
 
     def _run_plan(self, now: float, plan, after: str, why: str) -> AutoParkOutput:
+        self._turn_check = None      # 다른 회전·이동이 끼면 그 90° 회전 결과로 볼 수 없다
         self._realign_plan = plan
         self._after_plan_stage = after
         self.phase = AutoParkPhase.REALIGN
@@ -789,8 +837,11 @@ class AutoParkController:
         if self._look_stage == "TURN_IN":
             self._wall_turn_active = True
             sign = self._to_wall()
-            plan, _ = self._pulse_plan(now, sign, self._pulses_for_90(sign), "벽 쪽으로 90° 회전")
-            return self._run_plan(now, plan, "LOOK", "벽 쪽으로 90° 회전")
+            count = self._pulses_for_90(sign)
+            plan, _ = self._pulse_plan(now, sign, count, "벽 쪽으로 90° 회전")
+            out = self._run_plan(now, plan, "LOOK", "벽 쪽으로 90° 회전")
+            self._turn_check = (sign, count)
+            return out
 
         # LOOK: 멈춰서 look_sec 동안 마커를 모은다
         if self._look_started is None:
@@ -861,6 +912,19 @@ class AutoParkController:
         return self._decide_look(now)
 
     def _decide_look(self, now: float) -> AutoParkOutput:
+        note = None
+        yaws = self._look_yaws
+        if self._turn_check is not None:
+            if len(yaws) >= self.cfg.look_min_frames:
+                note = self._learn_turn(sum(yaws) / len(yaws))
+            self._turn_check = None
+        out = self._decide_look_inner(now)
+        if note:
+            self.last_look = f"{note} | {self.last_look}" if self.last_look else note
+            out = replace(out, reason=f"{note} | {out.reason}" if out.reason else note)
+        return out
+
+    def _decide_look_inner(self, now: float) -> AutoParkOutput:
         obs = self._look_obs
         yaws = self._look_yaws
 
@@ -1106,6 +1170,7 @@ class AutoParkController:
                 found_during_turn = any(m.id == self.target_slot for m in marker_frame.markers)
                 if found_during_turn:
                     self._realign_plan.clear()
+                    self._turn_check = None      # 90°를 다 돌지 않았으니 횟수 수정에 쓰지 않음
         if not self._realign_plan:
             self._wall_turn_active = False
             self.phase = AutoParkPhase.ARUCO_ALIGN
